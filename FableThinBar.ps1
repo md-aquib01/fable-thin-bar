@@ -27,6 +27,7 @@ function Set-AutoHide([bool]$on) {
 if ($Uninstall) {
     Stop-Process -Name $app, ThinBar -Force -ErrorAction SilentlyContinue
     Remove-ItemProperty -Path $runKey -Name $app, ThinBar -ErrorAction SilentlyContinue
+    Remove-ItemProperty -Path "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Serialize" -Name StartupDelayInMSec, WaitForIdleState -ErrorAction SilentlyContinue
     Remove-Item (Join-Path ([Environment]::GetFolderPath('Startup')) 'Fable Thin Bar.lnk'), (Join-Path ([Environment]::GetFolderPath('Startup')) 'ThinBar.lnk') -Force -ErrorAction SilentlyContinue
     Set-AutoHide $false
     Set-ItemProperty -Path $adv -Name TaskbarSi -Value 1 -Type DWord -ErrorAction SilentlyContinue
@@ -455,7 +456,9 @@ static class Native {
 }
 
 class Win { public IntPtr H; public string Title; public IntPtr Icon; public bool Active, Min; public string Exe = ""; }
-class Hit { public Rectangle R; public Action<MouseButtons> A; public string Key; public int Group = -1, Slot = -1; }
+class Hit { public Rectangle R; public Action<MouseButtons> A; public string Key, AKey; public int Group = -1, Slot = -1; }
+// per-button animation state: hover glow, press squish, pop-in when it appears, active-line width
+class Anim { public float Hover, Press, Pop, Ind, IndTarget = -1; public bool Used; }
 class Seg { public string T; public Font F; public Color C; public int Pad; public int W; public Action<MouseButtons> A; public int FixedW; public Action<Graphics, Rectangle, Color> Draw; }
 
 // Tiny log so a failed start-up or crash leaves a trace: %LOCALAPPDATA%\FableThinBar\error.log
@@ -619,6 +622,31 @@ static class Ui {
         p.CloseFigure();
         return p;
     }
+    // fade a popup in (and, if dy is set, glide it up a few pixels)
+    public static void FadeIn(Form f, int dy) {
+        try {
+            Point end = f.Location;
+            f.Opacity = 0;
+            if (dy != 0) f.Location = new Point(end.X, end.Y + dy);
+            int start = Environment.TickCount;
+            System.Windows.Forms.Timer t = new System.Windows.Forms.Timer();
+            t.Interval = 15;
+            t.Tick += delegate {
+                double k = Math.Min(1.0, (Environment.TickCount - start) / 140.0);
+                double e = 1 - Math.Pow(1 - k, 3);   // ease-out
+                if (!f.Visible || f.IsDisposed) { t.Stop(); t.Dispose(); return; }
+                f.Opacity = e;
+                if (dy != 0) f.Location = new Point(end.X, end.Y + (int)Math.Round(dy * (1 - e)));
+                if (k >= 1) { t.Stop(); t.Dispose(); f.Opacity = 1; }
+            };
+            t.Start();
+        } catch { f.Opacity = 1; }
+    }
+    public static float EaseOutBack(float t) {   // overshoots a little, then settles: a soft "pop"
+        t = Math.Max(0f, Math.Min(1f, t));
+        const float c1 = 1.9f, c3 = c1 + 1f;
+        return 1f + c3 * (float)Math.Pow(t - 1, 3) + c1 * (float)Math.Pow(t - 1, 2);
+    }
     public static void Layered(IntPtr h, Bitmap bmp, Point pos) {
         IntPtr scr = Native.GetDC(IntPtr.Zero), mem = Native.CreateCompatibleDC(scr), hb = IntPtr.Zero, old = IntPtr.Zero;
         try {
@@ -692,6 +720,7 @@ class PopMenu : Form {
         Bounds = new Rectangle(x, Math.Max(scr.Top + 8, barTop - H - (int)(6 * sc)), W, H);
         hover = -1;
         Show();
+        Ui.FadeIn(this, (int)(6 * sc));
         Native.SetForegroundWindow(Handle);
         Invalidate();
     }
@@ -1712,6 +1741,7 @@ class Launcher : Form {
         shownAt = Environment.TickCount; focusTries = 0; wasFront = false;
         OnQuery();   // empty box: shows your pinned items
         Show();
+        Ui.FadeIn(this, (int)(10 * sc));
         ForceFront();
         tb.Focus();
         Refresh(false);
@@ -2164,6 +2194,53 @@ class Bar : Form {
     int dragGroup = -1, dragFrom = -1, dragTo = -1, dragX, pinX0, pinSlot, winX0, winSlot;
     bool dragging; Point downPt;
     List<Win> restWins = new List<Win>();
+    Dictionary<string, Anim> anims = new Dictionary<string, Anim>();
+    Dictionary<IntPtr, Bitmap> iconBmps = new Dictionary<IntPtr, Bitmap>();
+    string hoverKey, pressKey;
+    System.Windows.Forms.Timer animTimer;
+    Anim A(string key) {
+        Anim a;
+        if (!anims.TryGetValue(key, out a)) { a = new Anim(); anims[key] = a; KickAnim(); }   // new: starts at Pop 0 and pops in
+        a.Used = true;
+        return a;
+    }
+    void KickAnim() {
+        if (animTimer == null) {
+            animTimer = new System.Windows.Forms.Timer();
+            animTimer.Interval = 16;
+            animTimer.Tick += delegate { StepAnims(); };
+        }
+        if (!animTimer.Enabled) animTimer.Start();
+    }
+    void StepAnims() {
+        bool moving = false;
+        foreach (KeyValuePair<string, Anim> kv in anims) {
+            Anim a = kv.Value;
+            float th = kv.Key == hoverKey ? 1f : 0f, tp = kv.Key == pressKey ? 1f : 0f;
+            a.Hover += (th - a.Hover) * 0.28f; if (Math.Abs(th - a.Hover) < 0.01f) a.Hover = th; else moving = true;
+            a.Press += (tp - a.Press) * 0.45f; if (Math.Abs(tp - a.Press) < 0.01f) a.Press = tp; else moving = true;
+            if (a.Pop < 1f) { a.Pop = Math.Min(1f, a.Pop + 0.06f); moving = true; }
+            if (a.IndTarget >= 0) { a.Ind += (a.IndTarget - a.Ind) * 0.22f; if (Math.Abs(a.IndTarget - a.Ind) < 0.5f) a.Ind = a.IndTarget; else moving = true; }
+        }
+        if (moving) Invalidate(); else animTimer.Stop();
+    }
+    // forget buttons that are gone (called after each paint)
+    void SweepAnims() {
+        List<string> dead = null;
+        foreach (KeyValuePair<string, Anim> kv in anims) { if (!kv.Value.Used) { if (dead == null) dead = new List<string>(); dead.Add(kv.Key); } kv.Value.Used = false; }
+        if (dead != null) foreach (string k in dead) anims.Remove(k);
+    }
+    // icon size for a button right now: grows a touch on hover, squishes when pressed, pops in when new
+    float IconScale(Anim a) { return (1f + 0.12f * a.Hover - 0.16f * a.Press) * (0.35f + 0.65f * Ui.EaseOutBack(a.Pop)); }
+    void FillRound(Graphics g, Rectangle r, Color c) {
+        SmoothingMode sm = g.SmoothingMode; g.SmoothingMode = SmoothingMode.AntiAlias;
+        using (GraphicsPath p = Ui.Round(r, (int)(5 * scale))) using (SolidBrush b = new SolidBrush(c)) g.FillPath(b, p);
+        g.SmoothingMode = sm;
+    }
+    static Color Mix(Color a, Color b, float t) {
+        t = Math.Max(0f, Math.Min(1f, t));
+        return Color.FromArgb((int)(a.R + (b.R - a.R) * t), (int)(a.G + (b.G - a.G) * t), (int)(a.B + (b.B - a.B) * t));
+    }
     // taskbar look + drag and drop
     int style;                 // 0 solid, 1 translucent, 2 transparent
     bool showStats = true;     // CPU / RAM
@@ -2235,7 +2312,11 @@ class Bar : Form {
         launcher.PinToBar = delegate(string exe) { Pin(exe); };
         launcher.IsBarPinned = delegate(string exe) { return IsPinned(exe); };
         IntPtr lh = launcher.Handle;   // create it now so the app list can load in the background
-        launcher.Refresh(true);
+        // the app list for search is built a little later, so it doesn't compete with sign-in
+        System.Windows.Forms.Timer late = new System.Windows.Forms.Timer();
+        late.Interval = 8000;
+        late.Tick += delegate { late.Stop(); late.Dispose(); launcher.Refresh(true); };
+        late.Start();
         SetSearchKey(searchKey);
         SetPos(); Tick(); LoadNotes(); timer.Start(); hideTimer.Start(); prevTimer.Start(); trimTimer.Start();
     }
@@ -2496,7 +2577,11 @@ class Bar : Form {
         tick++;
         UpdateFullscreen();
         if (tick % 10 == 5) EnsureNativeAutoHide();   // about every 3 s
-        if (tick % 33 == 0) iconCache.Clear();   // re-read window icons every ~10 s
+        if (tick % 33 == 0) {   // re-read window icons every ~10 s
+            iconCache.Clear();
+            foreach (Bitmap ob in iconBmps.Values) ob.Dispose();
+            iconBmps.Clear();
+        }
         wins = GetWindows();
 
         snapTick++;
@@ -2525,7 +2610,7 @@ class Bar : Form {
         charging = ps.PowerLineStatus == PowerLineStatus.Online;
         if (tick % 30 == 1) net = NetKind();
         if (tick % 30 == 2 || binStale) QueryBin();
-        if (tick == 1 || tick % 10 == 3) SyncNativePins();   // about every 3 s
+        if (tick == 20 || (tick > 20 && tick % 10 == 3)) SyncNativePins();   // first after ~6 s, then about every 3 s
         if (notesDirty && DateTime.UtcNow >= notesSaveAt) { notesDirty = false; SaveNotes(); }
 
         sigSb.Length = 0;
@@ -3396,6 +3481,9 @@ class Bar : Form {
         try { PaintBar(e); } catch (Exception ex) { Log.Write("paint: " + ex); }
     }
     void PaintBar(PaintEventArgs e) {
+        try { PaintBarInner(e); } finally { if (paintBg != Color.Black) SweepAnims(); }   // (the black pass of see-through modes is followed by a white one)
+    }
+    void PaintBarInner(PaintEventArgs e) {
         Graphics g = e.Graphics;
         g.Clear(paintBg);   // BG when solid; black, then white, for the two passes of the see-through styles
         hits.Clear();
@@ -3413,14 +3501,16 @@ class Bar : Form {
         // Start button (Windows logo)
         int sw = (int)(38 * scale);
         Rectangle sr = new Rectangle(0, 0, sw, H);
-        if (hoverR == sr) using (SolidBrush hb = new SolidBrush(HOV)) g.FillRectangle(hb, sr);
-        int ss = (int)Math.Round(7 * scale), gp = (int)Math.Max(1, Math.Round(2 * scale)), tot = 2 * ss + gp;   // logo about 16px
-        int x0 = sw / 2 - tot / 2, y0 = H / 2 - tot / 2;
-        using (SolidBrush lb = new SolidBrush(Color.FromArgb(120, 190, 255))) {
-            g.FillRectangle(lb, x0, y0, ss, ss); g.FillRectangle(lb, x0 + ss + gp, y0, ss, ss);
-            g.FillRectangle(lb, x0, y0 + ss + gp, ss, ss); g.FillRectangle(lb, x0 + ss + gp, y0 + ss + gp, ss, ss);
+        Anim sa = A("start"); sa.Pop = 1;
+        if (sa.Hover > 0.01f) FillRound(g, Rectangle.Inflate(sr, -(int)(3 * scale), -(int)(3 * scale)), Color.FromArgb((int)(255 * sa.Hover), HOV));
+        float ssc = 1f + 0.08f * sa.Hover - 0.14f * sa.Press;
+        float fs = 7 * scale * ssc, fg2 = Math.Max(1f, 2 * scale * ssc), ftot = 2 * fs + fg2;   // logo about 16px
+        float fx0 = sw / 2f - ftot / 2f, fy0 = H / 2f - ftot / 2f;
+        using (SolidBrush lb = new SolidBrush(Mix(Color.FromArgb(120, 190, 255), Color.FromArgb(170, 215, 255), sa.Hover))) {
+            g.FillRectangle(lb, fx0, fy0, fs, fs); g.FillRectangle(lb, fx0 + fs + fg2, fy0, fs, fs);
+            g.FillRectangle(lb, fx0, fy0 + fs + fg2, fs, fs); g.FillRectangle(lb, fx0 + fs + fg2, fy0 + fs + fg2, fs, fs);
         }
-        Hit sh = new Hit(); sh.R = sr; sh.A = StartClick; hits.Add(sh);
+        Hit sh = new Hit(); sh.R = sr; sh.A = StartClick; sh.AKey = "start"; hits.Add(sh);
 
         // Right-hand status segments
         List<Seg> segs = new List<Seg>();
@@ -3448,14 +3538,18 @@ class Bar : Form {
         }
         int x = W - sd - margin - total;
         int rightStart = x;
+        int segIx = 0;
         foreach (Seg s in segs) {
             x += s.Pad;
             Rectangle r = new Rectangle(x, 0, s.W, H);
             Rectangle hr = new Rectangle(x - 4, 3, s.W + 8, H - 6);
             Rectangle wr = new Rectangle(x - 3, 0, s.W + 6, H);   // slightly wider click target
-            if (hoverR == wr) using (SolidBrush hb = new SolidBrush(HOV)) g.FillRectangle(hb, hr);
-            if (s.Draw != null) s.Draw(g, r, s.C); else TextRenderer.DrawText(g, s.T, s.F, r, s.C, tf);
-            Hit h = new Hit(); h.R = wr; h.A = s.A; hits.Add(h);
+            string sk = "seg:" + (segIx++);
+            Anim san = A(sk); san.Pop = 1;
+            if (san.Hover > 0.01f) FillRound(g, hr, Color.FromArgb((int)(255 * san.Hover), HOV));
+            Rectangle rr = san.Press > 0.01f ? new Rectangle(r.X, r.Y + (int)Math.Round(1.5f * scale * san.Press), r.Width, r.Height) : r;   // tiny press-down
+            if (s.Draw != null) s.Draw(g, rr, s.C); else TextRenderer.DrawText(g, s.T, s.F, rr, s.C, tf);
+            Hit h = new Hit(); h.R = wr; h.A = s.A; h.AKey = sk; hits.Add(h);
             if (s == sPw) powerR = wr;
             if (s == sBin) binR = wr;
             if (s == s0) trayArrowR = wr;
@@ -3481,7 +3575,7 @@ class Bar : Form {
             Rectangle pr = new Rectangle(bx + k * pinW, ipad, pinW - ipad, H - 2 * ipad);
             if (!(pinDrag && pi == dragFrom)) DrawPinButton(g, pp, pr, false, iz);
             string pkey = pp;
-            Hit ph = new Hit(); ph.R = pr; ph.Key = "p:" + pp.ToLowerInvariant(); ph.Group = 0; ph.Slot = pi;
+            Hit ph = new Hit(); ph.R = pr; ph.Key = "p:" + pp.ToLowerInvariant(); ph.AKey = ph.Key; ph.Group = 0; ph.Slot = pi;
             ph.A = delegate(MouseButtons b) { PinClick(pkey, b); };
             hits.Add(ph);
         }
@@ -3499,7 +3593,7 @@ class Bar : Form {
         int avail = rightStart - bx - (int)(10 * scale);
         winX0 = bx; winSlot = 0;
         if (rest.Count > 0 && avail > 0) {
-            int bw = Math.Min((int)(190 * scale), avail / rest.Count);
+            int bw = Math.Min(pinW, avail / rest.Count);   // icon-only, same size as pinned apps (title shows in the hover preview)
             winSlot = bw;
             int pad = (int)(2 * scale), isz = (int)(20 * scale);
             List<int> word = new List<int>();
@@ -3511,7 +3605,7 @@ class Bar : Form {
                 Rectangle r = new Rectangle(bx + k * bw, pad, bw - pad, H - 2 * pad);
                 if (!(winDrag && wi == dragFrom)) DrawWinButton(g, w, r, false, isz, tf);
                 Win cw = w;
-                Hit wh = new Hit(); wh.R = r; wh.Key = "w:" + cw.H.ToInt64(); wh.Group = 1; wh.Slot = wi;
+                Hit wh = new Hit(); wh.R = r; wh.Key = "w:" + cw.H.ToInt64(); wh.AKey = wh.Key; wh.Group = 1; wh.Slot = wi;
                 wh.A = delegate(MouseButtons b) { WinClick(cw, b); }; hits.Add(wh);
             }
             if (winDrag) {
@@ -3525,33 +3619,54 @@ class Bar : Form {
         List<Win> pg = Group(pp);
         bool pact = false;
         foreach (Win pwn in pg) if (pwn.Active && !pwn.Min) pact = true;
-        if (lifted || pact || hoverR == pr) using (SolidBrush pb = new SolidBrush((lifted || pact) ? ACT : HOV)) g.FillRectangle(pb, pr);
         Icon pic = FileIcon(pp);
-        if (pic != null) { try { g.DrawIcon(pic, new Rectangle(pr.X + (pr.Width - iz) / 2, pr.Y + (pr.Height - iz) / 2, iz, iz)); } catch { } }
-        else TextRenderer.DrawText(g, "?", font, pr, FG, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
-        if (pg.Count > 0) {
-            int ih = Math.Max(2, (int)(2 * scale)), iw = pact ? pr.Width / 2 : pr.Width / 4;
-            using (SolidBrush ib = new SolidBrush(pact ? ACCENT : DIM)) g.FillRectangle(ib, pr.X + (pr.Width - iw) / 2, pr.Bottom - ih, iw, ih);
-        }
+        DrawIconButton(g, "p:" + pp.ToLowerInvariant(), pr, lifted, pact, pg.Count > 0, pic, iz);
     }
 
     void DrawWinButton(Graphics g, Win w, Rectangle r, bool lifted, int isz, TextFormatFlags tf) {
-        bool act = w.Active && !w.Min;
-        if (lifted || act || hoverR == r) using (SolidBrush bb = new SolidBrush((lifted || act) ? ACT : HOV)) g.FillRectangle(bb, r);
-        int tx = r.X + (int)(6 * scale);
-        if (w.Icon != IntPtr.Zero) {
-            try { g.DrawIcon(Icon.FromHandle(w.Icon), new Rectangle(tx, r.Y + (r.Height - isz) / 2, isz, isz)); } catch { }
-            tx += isz + (int)(6 * scale);
-        }
-        Rectangle tr = new Rectangle(tx, r.Y, Math.Max(0, r.Right - tx - (int)(4 * scale)), r.Height);
-        if (tr.Width > 8) TextRenderer.DrawText(g, w.Title, font, tr, w.Min ? DIM : FG, tf);
-        if (act) using (SolidBrush ab = new SolidBrush(ACCENT)) g.FillRectangle(ab, r.X + r.Width / 4, r.Bottom - Math.Max(2, (int)(2 * scale)), r.Width / 2, Math.Max(2, (int)(2 * scale)));
+        Icon ic = null;
+        if (w.Icon != IntPtr.Zero) { try { ic = Icon.FromHandle(w.Icon); } catch { } }
+        DrawIconButton(g, "w:" + w.H.ToInt64(), r, lifted, w.Active && !w.Min, true, ic, isz);
     }
+
+    // one app button: rounded glow that fades in on hover, icon that grows a touch / squishes / pops in,
+    // and a little line underneath that stretches out when the app is in front
+    void DrawIconButton(Graphics g, string key, Rectangle r, bool lifted, bool active, bool running, Icon ic, int iz) {
+        Anim a = A(key);
+        float glow = Math.Max(a.Hover, lifted ? 1f : 0f);
+        if (active) FillRound(g, r, Mix(ACT, Color.FromArgb(72, 72, 72), a.Hover));
+        else if (glow > 0.01f) FillRound(g, r, Color.FromArgb((int)(255 * glow), HOV));
+        float k = IconScale(a);
+        float sz = iz * k, lift = 1.5f * scale * a.Hover * (1 - a.Press);
+        RectangleF ir = new RectangleF(r.X + (r.Width - sz) / 2f, r.Y + (r.Height - sz) / 2f - lift, sz, sz);
+        if (ic != null) {
+            try {
+                Bitmap bm;
+                if (!iconBmps.TryGetValue(ic.Handle, out bm)) { bm = ic.ToBitmap(); iconBmps[ic.Handle] = bm; }
+                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                g.DrawImage(bm, ir);
+            } catch { }
+        } else TextRenderer.DrawText(g, "?", font, r, FG, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+        // indicator: long accent line when active, short grey dot-line when just running
+        a.IndTarget = active ? r.Width * 0.5f : (running ? r.Width * 0.22f : 0f);
+        KickIfNeeded(a);
+        if (a.Ind > 0.5f) {
+            float ih = Math.Max(2f, 2.2f * scale), iw = a.Ind;
+            RectangleF lr = new RectangleF(r.X + (r.Width - iw) / 2f, r.Bottom - ih, iw, ih);
+            SmoothingMode sm = g.SmoothingMode; g.SmoothingMode = SmoothingMode.AntiAlias;
+            using (GraphicsPath p = Ui.Round(Rectangle.Round(lr), (int)Math.Max(1, ih / 2))) using (SolidBrush b = new SolidBrush(active ? ACCENT : DIM)) g.FillPath(b, p);
+            g.SmoothingMode = sm;
+        }
+    }
+    void KickIfNeeded(Anim a) { if (a.IndTarget >= 0 && Math.Abs(a.IndTarget - a.Ind) >= 0.5f) KickAnim(); }
 
     // ---------- drag to arrange ----------
     protected override void OnMouseDown(MouseEventArgs e) {
         dragGroup = -1; dragFrom = -1; dragging = false;
         trayOpenAtDown = trayShown || OverflowWindow() != IntPtr.Zero;
+        pressKey = null;
+        foreach (Hit ph in hits) if (ph.R.Contains(e.Location)) { pressKey = ph.AKey; break; }
+        KickAnim();
         if (e.Button == MouseButtons.Left) {
             foreach (Hit h in hits)
                 if (h.R.Contains(e.Location)) {
@@ -3587,13 +3702,15 @@ class Bar : Form {
                 return;
             }
         }
-        Rectangle nr = Rectangle.Empty;
-        foreach (Hit h in hits) if (h.R.Contains(e.Location)) { nr = h.R; break; }
+        Rectangle nr = Rectangle.Empty; string nk = null;
+        foreach (Hit h in hits) if (h.R.Contains(e.Location)) { nr = h.R; nk = h.AKey; break; }
         if (nr != hoverR) { hoverR = nr; Invalidate(); }
+        if (nk != hoverKey) { hoverKey = nk; KickAnim(); }
         base.OnMouseMove(e);
     }
-    protected override void OnMouseLeave(EventArgs e) { hoverR = Rectangle.Empty; Invalidate(); base.OnMouseLeave(e); }
+    protected override void OnMouseLeave(EventArgs e) { hoverR = Rectangle.Empty; hoverKey = null; pressKey = null; KickAnim(); Invalidate(); base.OnMouseLeave(e); }
     protected override void OnMouseUp(MouseEventArgs e) {
+        pressKey = null; KickAnim();   // spring back
         HidePreview();
         ClosePop();
         if (dragging) {   // finished dragging: apply the new order, and don't treat it as a click
@@ -3670,6 +3787,13 @@ Set-Content -Path "$exe.config" -Value $cfg -Encoding ASCII
 # Hide the built-in taskbar (auto-hide) and start the thin bar at logon
 Set-AutoHide $true
 Set-ItemProperty -Path $runKey -Name $app -Value "`"$exe`""
+# Windows waits several seconds after sign-in before starting apps; skip that wait so the bar appears right away
+try {
+    $ser = "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Serialize"
+    if (-not (Test-Path $ser)) { New-Item -Path $ser -Force | Out-Null }
+    Set-ItemProperty -Path $ser -Name StartupDelayInMSec -Value 0 -Type DWord
+    Set-ItemProperty -Path $ser -Name WaitForIdleState -Value 0 -Type DWord
+} catch { }
 # Second auto-start route (Startup folder) as a backup. If both fire, the second copy just exits.
 try {
     $lnk = Join-Path ([Environment]::GetFolderPath('Startup')) 'Fable Thin Bar.lnk'
