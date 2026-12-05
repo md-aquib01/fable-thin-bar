@@ -2285,6 +2285,55 @@ class Bar : Form {
         return b != IntPtr.Zero && Native.IsWindowVisible(b);
     }
 
+    // ---------- keep the real taskbar from holding space ----------
+    // The hidden Windows taskbar must stay on auto-hide; if Windows switches that off (after an update,
+    // an Explorer restart or a settings change), it keeps reserving its strip and our bar sits above an empty gap.
+    void EnsureNativeAutoHide() {
+        try {
+            IntPtr tray = Native.FindWindow("Shell_TrayWnd", null);
+            if (tray == IntPtr.Zero) return;
+            APPBARDATA d = new APPBARDATA();
+            d.cbSize = Marshal.SizeOf(typeof(APPBARDATA)); d.hWnd = tray;
+            int state = (int)Native.SHAppBarMessage(4, ref d).ToUInt32();   // ABM_GETSTATE
+            if ((state & 1) != 0) return;                                    // already auto-hide
+            d.lParam = (IntPtr)(state | 1);
+            Native.SHAppBarMessage(10, ref d);                               // ABM_SETSTATE: ABS_AUTOHIDE
+            Log.Write("Windows taskbar was not on auto-hide; switched it back");
+            SetPos();
+        } catch (Exception ex) { Log.Write("auto-hide check: " + ex.Message); }
+    }
+
+    // ---------- step aside for full-screen apps ----------
+    // Windows' own full-screen notice misses many apps (borderless games, browser F11, some players),
+    // so the bar also checks whether the window in front covers the whole main screen.
+    bool fsHint, fsHidden;
+    bool ForegroundIsFullscreen() {
+        IntPtr fg = Native.GetForegroundWindow();
+        if (fg == IntPtr.Zero) return false;
+        uint pid; Native.GetWindowThreadProcessId(fg, out pid);
+        if (pid == (uint)Process.GetCurrentProcess().Id) return fsHidden;   // our own popups don't change anything
+        StringBuilder c = new StringBuilder(64); Native.GetClassName(fg, c, 64);
+        string cls = c.ToString();
+        if (cls == "Progman" || cls == "WorkerW" || cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd") return false;
+        RECT r; if (!Native.GetWindowRect(fg, out r)) return false;
+        Screen sc = Screen.FromHandle(fg);
+        if (!sc.Primary) return false;
+        Rectangle b = sc.Bounds;
+        return r.Left <= b.Left && r.Top <= b.Top && r.Right >= b.Right && r.Bottom >= b.Bottom;
+    }
+    void UpdateFullscreen() {
+        bool fs = fsHint || ForegroundIsFullscreen();
+        if (fs && !fsHidden) {
+            fsHidden = true; HidePreview(); ClosePop();
+            Native.ShowWindow(Handle, 0);   // SW_HIDE (keeps the reserved space, which the full-screen app covers anyway)
+        } else if (!fs && fsHidden) {
+            fsHidden = false; fsHint = false;
+            Native.ShowWindow(Handle, 8);   // SW_SHOWNA: back without taking focus
+            TopMost = false; TopMost = true;
+            if (layeredMode) RenderLayered(); else Invalidate();
+        }
+    }
+
     void SetPos() {
         Rectangle scr = Screen.PrimaryScreen.Bounds;
         APPBARDATA d = new APPBARDATA();
@@ -2300,8 +2349,8 @@ class Bar : Form {
         if (tbMsg != 0 && m.Msg == (int)tbMsg) { RegisterBar(); SetPos(); Log.Write("Explorer restarted - bar re-registered"); }   // Explorer was restarted
         if (appMsg != 0 && m.Msg == (int)appMsg) {
             int n = m.WParam.ToInt32();
-            if (n == 1) SetPos();                              // ABN_POSCHANGED
-            else if (n == 2) TopMost = (m.LParam == IntPtr.Zero); // ABN_FULLSCREENAPP: step aside for fullscreen apps
+            if (n == 1) SetPos();                                   // ABN_POSCHANGED
+            else if (n == 2) { fsHint = m.LParam != IntPtr.Zero; UpdateFullscreen(); }   // ABN_FULLSCREENAPP
         }
         base.WndProc(ref m);
     }
@@ -2445,6 +2494,8 @@ class Bar : Form {
 
     void Tick() {
         tick++;
+        UpdateFullscreen();
+        if (tick % 10 == 5) EnsureNativeAutoHide();   // about every 3 s
         if (tick % 33 == 0) iconCache.Clear();   // re-read window icons every ~10 s
         wins = GetWindows();
 
