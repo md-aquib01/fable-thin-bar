@@ -45,23 +45,25 @@ No installer and no third-party software: it builds a small app with the C# comp
 
 ## Install
 
-1. Download [`FableThinBar.ps1`](FableThinBar.ps1) (open it, then **Download raw file**).
-2. In the folder you saved it to, hold **Shift**, right-click an empty spot and choose **Open in Terminal** (or **Open PowerShell window here**).
-3. Run:
+1. **[Download Fable Thin Bar (ZIP)](https://github.com/md-aquib01/fable-thin-bar/archive/refs/heads/main.zip)** and extract it.
+2. Double-click **`Install Fable Thin Bar.bat`**.
 
-   ```powershell
-   powershell -ExecutionPolicy Bypass -File .\FableThinBar.ps1
-   ```
+That's it. The screen flickers once while Explorer restarts, then the bar appears. It starts automatically every time you sign in.
 
-The screen flickers once while Explorer restarts, then the bar appears. It starts automatically at every sign-in.
+If Windows shows "Windows protected your PC", click **More info → Run anyway**. That appears for any small app that isn't code-signed.
 
 ## Remove
 
-```powershell
-powershell -ExecutionPolicy Bypass -File .\FableThinBar.ps1 -Uninstall
-```
+Double-click **`Uninstall Fable Thin Bar.bat`**. It stops the bar, removes auto-start and the app folder (including your pins and sticky notes), and brings the normal taskbar back. To just close the bar until the next sign-in, right-click it and choose **Exit Fable Thin Bar**.
 
-This stops the bar, removes auto-start and the app folder (including your pins and sticky notes), and brings the normal taskbar back. You can also right-click the bar and choose **Exit Fable Thin Bar** to close it until the next sign-in.
+<details>
+<summary>Prefer the command line?</summary>
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\FableThinBar.ps1              # install / update
+powershell -ExecutionPolicy Bypass -File .\FableThinBar.ps1 -Uninstall   # remove
+```
+</details>
 
 ## Good to know
 
