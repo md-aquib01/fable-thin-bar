@@ -2247,6 +2247,8 @@ class Bar : Form {
     bool showStats = true;     // CPU / RAM
     bool searchKey = true;     // Win+Space opens the search box
     bool autoHide;             // slide away when not in use
+    bool floating;             // rounded bar floating above the bottom edge (always slides away)
+    bool HideMode { get { return autoHide || floating; } }
     Launcher launcher;
     static Native.LLProc hookProc;   // kept in a field so it is never garbage-collected
     IntPtr kbHook; bool swallowSpaceUp;
@@ -2320,13 +2322,13 @@ class Bar : Form {
         late.Tick += delegate { late.Stop(); late.Dispose(); launcher.Refresh(true); };
         late.Start();
         SetSearchKey(searchKey);
-        if (autoHide) SetAutoHide(true);
+        if (HideMode) SetAutoHide(autoHide);   // floating also hides
         SetPos(); Tick(); LoadNotes(); timer.Start(); hideTimer.Start(); prevTimer.Start(); trimTimer.Start();
     }
 
     bool registered;
     void RegisterBar() {
-        if (autoHide) return;   // an auto-hiding bar doesn't reserve screen space
+        if (HideMode) return;   // an auto-hiding or floating bar doesn't reserve screen space
         registered = true;
         APPBARDATA d = new APPBARDATA();
         d.cbSize = Marshal.SizeOf(typeof(APPBARDATA)); d.hWnd = Handle; d.uCallbackMessage = appMsg;
@@ -2381,8 +2383,15 @@ class Bar : Form {
     bool ahShown = true, ahSliding;
     int ahFrom, ahTo, ahStart, ahDur, ahLastInside;
     System.Windows.Forms.Timer ahTimer;
+    void SetFloating(bool on) {
+        floating = on;
+        wallStrip = null;   // the glass behind it moves
+        SetAutoHide(autoHide);
+        ApplyStyle();       // floating is always drawn with rounded, see-through corners
+    }
     void SetAutoHide(bool on) {
-        autoHide = on; ahOn = on;
+        autoHide = on;
+        on = HideMode; ahOn = on;
         if (on) {
             if (registered) {
                 APPBARDATA d = new APPBARDATA(); d.cbSize = Marshal.SizeOf(typeof(APPBARDATA)); d.hWnd = Handle;
@@ -2399,16 +2408,27 @@ class Bar : Form {
         }
     }
     void MouseAtEdge() {   // from the hook: pointer touched the bottom edge
-        if (!autoHide || fsHidden || ahShown && !ahSliding) return;
+        if (!HideMode || fsHidden || ahShown && !ahSliding) return;
         Slide(true);
+    }
+    // where the bar rests when visible
+    int FloatGap { get { return (int)(10 * scale); } }
+    Rectangle ShownRect() {
+        Rectangle scr = Screen.PrimaryScreen.Bounds;
+        if (floating) {
+            int m = (int)(28 * scale);
+            return new Rectangle(scr.Left + m, scr.Bottom - barH - FloatGap, scr.Width - 2 * m, barH);
+        }
+        if (autoHide) return new Rectangle(scr.Left, scr.Bottom - barH, scr.Width, barH);
+        return Bounds;
     }
     void Slide(bool show) {
         Rectangle scr = Screen.PrimaryScreen.Bounds;
-        int up = scr.Bottom - barH, down = scr.Bottom;
+        int up = ShownRect().Y, down = scr.Bottom + 1;
         if (show == ahShown && !ahSliding) return;
         ahShown = show; ahHiddenNow = !show;
         ahFrom = Top; ahTo = show ? up : down;
-        ahDur = show ? 90 : 140; ahStart = Environment.TickCount; ahSliding = true;
+        ahDur = show ? (floating ? 150 : 90) : 140; ahStart = Environment.TickCount; ahSliding = true;
         if (show) {
             ahLastInside = Environment.TickCount;
             if (layeredMode) RenderLayered();   // fresh picture before it appears
@@ -2422,21 +2442,26 @@ class Bar : Form {
         ahTimer.Start();
         SlideStep();
     }
+    static float SpringUp(float k) {   // ease-out-back with a small overshoot
+        const float c1 = 1.25f, c3 = c1 + 1f;
+        return 1f + c3 * (float)Math.Pow(k - 1, 3) + c1 * (float)Math.Pow(k - 1, 2);
+    }
     void SlideStep() {
         float k = Math.Min(1f, (Environment.TickCount - ahStart) / (float)ahDur);
-        float e = ahShown ? 1f - (float)Math.Pow(1 - k, 3) : k * k;   // fast start when showing, gentle start when hiding
+        // showing: fast start (floating also overshoots a hair and settles, like a spring); hiding: gentle start
+        float e = ahShown ? (floating ? SpringUp(k) : 1f - (float)Math.Pow(1 - k, 3)) : k * k;
         int y = (int)Math.Round(ahFrom + (ahTo - ahFrom) * e);
         Native.SetWindowPos(Handle, IntPtr.Zero, Left, y, 0, 0, 0x0001 | 0x0004 | 0x0010);   // move only
         if (k >= 1f) { ahSliding = false; ahTimer.Stop(); if (layeredMode && ahShown) RenderLayered(); }
     }
     void AutoHideTick() {   // runs with the preview timer (~80 ms)
-        if (autoHide && !ahShown && !fsHidden) {
+        if (HideMode && !ahShown && !fsHidden) {
             Point pc = Cursor.Position;
             if (pc.Y >= edgeY && pc.X >= edgeL && pc.X < edgeR) { MouseAtEdge(); return; }   // backup for when the hook can't see the pointer
         }
-        if (!autoHide || !ahShown || ahSliding || fsHidden) return;
+        if (!HideMode || !ahShown || ahSliding || fsHidden) return;
         Point c = Cursor.Position;
-        bool busy = Bounds.Contains(c) || dragging || (pop != null && pop.Visible) || (preview != null && preview.Visible)
+        bool busy = (c.X >= Left && c.X < Right && c.Y >= Top - 2) || dragging || (pop != null && pop.Visible) || (preview != null && preview.Visible)
                     || trayShown || trayBusy;
         if (busy) { ahLastInside = Environment.TickCount; return; }
         if (Environment.TickCount - ahLastInside > 350) Slide(false);
@@ -2496,9 +2521,10 @@ class Bar : Form {
 
     void SetPos() {
         Rectangle scr = Screen.PrimaryScreen.Bounds;
-        if (autoHide) {   // full width along the bottom edge; up when shown, just below the screen when hidden
+        if (HideMode) {   // shown: its resting place; hidden: just below the screen
             edgeY = scr.Bottom - 1; edgeL = scr.Left; edgeR = scr.Right;
-            Bounds = new Rectangle(scr.Left, ahShown ? scr.Bottom - barH : scr.Bottom, scr.Width, barH);
+            Rectangle up = ShownRect();
+            Bounds = new Rectangle(up.X, ahShown ? up.Y : scr.Bottom + 1, up.Width, up.Height);
             return;
         }
         APPBARDATA d = new APPBARDATA();
@@ -3113,13 +3139,14 @@ class Bar : Form {
                 else if (k == "stats") showStats = v != "0";
                 else if (k == "search") searchKey = v != "0";
                 else if (k == "autohide") autoHide = v == "1";
+                else if (k == "floating") floating = v == "1";
             }
         } catch { }
     }
     void SaveSettings() {
         try {
             Directory.CreateDirectory(Path.GetDirectoryName(settingsFile));
-            File.WriteAllLines(settingsFile, new string[] { "style=" + style, "stats=" + (showStats ? 1 : 0), "search=" + (searchKey ? 1 : 0), "autohide=" + (autoHide ? 1 : 0) });
+            File.WriteAllLines(settingsFile, new string[] { "style=" + style, "stats=" + (showStats ? 1 : 0), "search=" + (searchKey ? 1 : 0), "autohide=" + (autoHide ? 1 : 0), "floating=" + (floating ? 1 : 0) });
         } catch { }
     }
     // Uses Windows' (undocumented) accent policy: blur behind the bar, or a fully clear bar.
@@ -3142,7 +3169,7 @@ class Bar : Form {
         try {
             SetAccent(Handle, 0, 0);
             int ex = Native.GetWindowLong(Handle, -20);
-            if (style == 0) {
+            if (style == 0 && !floating) {
                 if (layeredMode) { layeredMode = false; Native.SetWindowLong(Handle, -20, ex & ~0x80000); }
                 BackColor = BG; paintBg = BG;
                 Invalidate(true); Update();
@@ -3184,7 +3211,7 @@ class Bar : Form {
             style = Microsoft.Win32.Registry.GetValue(@"HKEY_CURRENT_USER\Control Panel\Desktop", "WallpaperStyle", "10") as string ?? "10";
             tile = Microsoft.Win32.Registry.GetValue(@"HKEY_CURRENT_USER\Control Panel\Desktop", "TileWallpaper", "0") as string ?? "0";
         } catch { }
-        string key = file + "|" + (file.Length > 0 ? File.GetLastWriteTimeUtc(file).Ticks.ToString() : "") + "|" + style + tile + "|" + Bounds;
+        string key = file + "|" + (file.Length > 0 ? File.GetLastWriteTimeUtc(file).Ticks.ToString() : "") + "|" + style + tile + "|" + ShownRect();
         if (wallStrip != null && key == wallKey) return wallStrip;
         int m = (int)(10 * scale), SH = H + 2 * m, r = Math.Max(2, (int)(5 * scale));   // a little blur
         int[] px = new int[W * SH];
@@ -3202,9 +3229,10 @@ class Bar : Form {
                         else if (style == "6") { float k = Math.Min(scr.Width / iw, scr.Height / ih); dest = new RectangleF(scr.X + (scr.Width - iw * k) / 2, scr.Y + (scr.Height - ih * k) / 2, iw * k, ih * k); }   // fit
                         else if (style == "0" && tile != "1") dest = new RectangleF(scr.X + (scr.Width - iw) / 2, scr.Y + (scr.Height - ih) / 2, iw, ih);   // centre
                         else { float k = Math.Max(scr.Width / iw, scr.Height / ih); dest = new RectangleF(scr.X + (scr.Width - iw * k) / 2, scr.Y + (scr.Height - ih * k) / 2, iw * k, ih * k); }   // fill (default)
-                        g.TranslateTransform(-Left, -(Top - m));
+                        Rectangle home = ShownRect();
+                        g.TranslateTransform(-home.Left, -(home.Top - m));
                         g.InterpolationMode = InterpolationMode.Bilinear;
-                        if (style == "0" && tile == "1") { using (TextureBrush tb = new TextureBrush(img)) g.FillRectangle(tb, Left, Top - m, W, SH); }
+                        if (style == "0" && tile == "1") { using (TextureBrush tb = new TextureBrush(img)) g.FillRectangle(tb, home.Left, home.Top - m, W, SH); }
                         else g.DrawImage(img, dest);
                     }
                 }
@@ -3254,7 +3282,8 @@ class Bar : Form {
             // what sits under the text and icons:
             //   translucent = blurred wallpaper under a dark tint (solid, so it looks like frosted glass)
             //   transparent = almost nothing (never 0, or clicks would fall through to the desktop)
-            int ta = style == 1 ? 255 : 2, tr = 18, tg = 18, tbl = 20;
+            int ta = style == 1 ? 255 : (style == 0 ? 255 : 2), tr = style == 0 ? BG.R : 18, tg = style == 0 ? BG.G : 18, tbl = style == 0 ? BG.B : 20;
+            float rad = floating ? 9 * scale : 0;
             int[] wall = style == 1 ? WallStrip(W, H) : null;
             const int TINT = 150;   // how dark the glass is (0-255)
             int[] po = new int[n];
@@ -3267,7 +3296,7 @@ class Bar : Form {
                         rtg = (((wv >> 8) & 255) * (255 - TINT) + tg * TINT) / 255;
                         rtb = ((wv & 255) * (255 - TINT) + tbl * TINT) / 255;
                     }
-                    if (y == 0) {   // 1px top edge: white at 10%
+                    if (y == 0 && !floating) {   // 1px top edge: white at 10%
                         rtr = (255 * 26 + rtr * 229) / 255; rtg = (255 * 26 + rtg * 229) / 255; rtb = (255 * 26 + rtb * 229) / 255;
                         rta = rta + 26 * (255 - rta) / 255;
                     }
@@ -3282,6 +3311,24 @@ class Bar : Form {
                     if (oa <= 0) { po[i] = 0; continue; }
                     int under = rta * (255 - al) / 255;
                     int orr = (cr * al + rtr * under) / oa, og = (cg * al + rtg * under) / oa, ob = (cb * al + rtb * under) / oa;
+                    if (rad > 0) {
+                        // rounded corners (smooth edge) and a soft 1px light border all round
+                        float px = x + 0.5f, py = y + 0.5f;
+                        bool cx = px < rad || px > W - rad, cy = py < rad || py > H - rad;
+                        float inside;
+                        if (cx && cy) {
+                            float qx = Math.Max(rad, Math.Min(W - rad, px)), qy = Math.Max(rad, Math.Min(H - rad, py));
+                            inside = rad - (float)Math.Sqrt((px - qx) * (px - qx) + (py - qy) * (py - qy));
+                        } else inside = Math.Min(Math.Min(px, W - px), Math.Min(py, H - py));
+                        float cov = Math.Max(0f, Math.Min(1f, inside + 0.5f));
+                        if (inside < 1.5f && cov > 0) {   // border: white at ~14%
+                            float bw = Math.Max(0f, Math.Min(1f, 1.5f - inside)) * 0.14f;
+                            orr = (int)(orr + (255 - orr) * bw); og = (int)(og + (255 - og) * bw); ob = (int)(ob + (255 - ob) * bw);
+                            oa = (int)(oa + (255 - oa) * bw);
+                        }
+                        oa = (int)(oa * cov);
+                        if (oa <= 0) { po[i] = 0; continue; }
+                    }
                     po[i] = (oa << 24) | (orr << 16) | (og << 8) | ob;
                 }
             }
@@ -3393,7 +3440,8 @@ class Bar : Form {
         m.Add(MI(null, "Show desktop", delegate { Key2(0x5B, 0x44); }));
         m.Add(MI(showStats ? "\uE73E" : null, "Show CPU and RAM", delegate { showStats = !showStats; SaveSettings(); Invalidate(); }));
         m.Add(MI(searchKey ? "\uE73E" : null, "Win+Space search", delegate { searchKey = !searchKey; SetSearchKey(searchKey); SaveSettings(); }));
-        m.Add(MI(autoHide ? "\uE73E" : null, "Auto-hide", delegate { SetAutoHide(!autoHide); SaveSettings(); }));
+        m.Add(MI(autoHide || floating ? "\uE73E" : null, "Auto-hide", delegate { if (floating) return; SetAutoHide(!autoHide); SaveSettings(); }));
+        m.Add(MI(floating ? "\uE73E" : null, "Floating bar", delegate { SetFloating(!floating); SaveSettings(); }));
         m.Add(MI("\uE838", "Open Thinbar Search folder", delegate {
             try { string cd = AppIndex.CustomDir(); Directory.CreateDirectory(cd); Process.Start("explorer.exe", "\"" + cd + "\""); } catch { }
         }));
@@ -3600,7 +3648,7 @@ class Bar : Form {
         if (style == 0) {
             using (LinearGradientBrush fb = new LinearGradientBrush(new Rectangle(0, 0, W, H + 1), Color.FromArgb(8, 255, 255, 255), Color.FromArgb(0, 255, 255, 255), LinearGradientMode.Vertical))
                 g.FillRectangle(fb, 0, 0, W, H);
-            using (SolidBrush tb = new SolidBrush(Color.FromArgb(26, 255, 255, 255)))
+            if (!floating) using (SolidBrush tb = new SolidBrush(Color.FromArgb(26, 255, 255, 255)))
                 g.FillRectangle(tb, 0, 0, W, 1);
         }
         TextFormatFlags tf = TextFormatFlags.NoPadding | TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix;
