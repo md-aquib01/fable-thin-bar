@@ -408,6 +408,7 @@ static class Native {
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
     [DllImport("user32.dll")] public static extern bool LockWorkStation();
     [DllImport("user32.dll")] public static extern bool ReleaseCapture();
+    [DllImport("user32.dll")] public static extern bool IsZoomed(IntPtr h);
     public delegate IntPtr LLProc(int code, IntPtr w, IntPtr l);
     [DllImport("user32.dll")] public static extern IntPtr SetWindowsHookEx(int id, LLProc proc, IntPtr mod, uint thread);
     [DllImport("user32.dll")] public static extern bool UnhookWindowsHookEx(IntPtr hook);
@@ -2429,6 +2430,10 @@ class Bar : Form {
         if (k >= 1f) { ahSliding = false; ahTimer.Stop(); if (layeredMode && ahShown) RenderLayered(); }
     }
     void AutoHideTick() {   // runs with the preview timer (~80 ms)
+        if (autoHide && !ahShown && !fsHidden) {
+            Point pc = Cursor.Position;
+            if (pc.Y >= edgeY && pc.X >= edgeL && pc.X < edgeR) { MouseAtEdge(); return; }   // backup for when the hook can't see the pointer
+        }
         if (!autoHide || !ahShown || ahSliding || fsHidden) return;
         Point c = Cursor.Position;
         bool busy = Bounds.Contains(c) || dragging || (pop != null && pop.Visible) || (preview != null && preview.Visible)
@@ -2467,6 +2472,9 @@ class Bar : Form {
         StringBuilder c = new StringBuilder(64); Native.GetClassName(fg, c, 64);
         string cls = c.ToString();
         if (cls == "Progman" || cls == "WorkerW" || cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd") return false;
+        if (Native.IsZoomed(fg)) return false;   // maximized, not full screen
+        int st = Native.GetWindowLong(fg, -16);
+        if ((st & 0x00C00000) == 0x00C00000 && (st & 0x00040000) != 0) return false;   // has a title bar and resizable border: a normal window
         RECT r; if (!Native.GetWindowRect(fg, out r)) return false;
         Screen sc = Screen.FromHandle(fg);
         if (!sc.Primary) return false;
