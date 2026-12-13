@@ -2245,6 +2245,7 @@ class Bar : Form {
     int style;                 // 0 solid, 1 translucent, 2 transparent
     bool showStats = true;     // CPU / RAM
     bool searchKey = true;     // Win+Space opens the search box
+    bool autoHide;             // slide away when not in use
     Launcher launcher;
     static Native.LLProc hookProc;   // kept in a field so it is never garbage-collected
     IntPtr kbHook; bool swallowSpaceUp;
@@ -2296,7 +2297,7 @@ class Bar : Form {
         popClosedAt = Environment.TickCount - 10000;
         prevTimer = new System.Windows.Forms.Timer();
         prevTimer.Interval = 80;
-        prevTimer.Tick += delegate { PreviewTick(); TrayState(); };
+        prevTimer.Tick += delegate { PreviewTick(); TrayState(); AutoHideTick(); };
     }
 
     protected override bool ShowWithoutActivation { get { return true; } }
@@ -2318,10 +2319,14 @@ class Bar : Form {
         late.Tick += delegate { late.Stop(); late.Dispose(); launcher.Refresh(true); };
         late.Start();
         SetSearchKey(searchKey);
+        if (autoHide) SetAutoHide(true);
         SetPos(); Tick(); LoadNotes(); timer.Start(); hideTimer.Start(); prevTimer.Start(); trimTimer.Start();
     }
 
+    bool registered;
     void RegisterBar() {
+        if (autoHide) return;   // an auto-hiding bar doesn't reserve screen space
+        registered = true;
         APPBARDATA d = new APPBARDATA();
         d.cbSize = Marshal.SizeOf(typeof(APPBARDATA)); d.hWnd = Handle; d.uCallbackMessage = appMsg;
         Native.SHAppBarMessage(0, ref d);   // ABM_NEW
@@ -2364,6 +2369,72 @@ class Bar : Form {
         if (a != IntPtr.Zero && Native.IsWindowVisible(a)) return true;
         IntPtr b = Native.FindWindow("NotifyIconOverflowWindow", null);              // Windows 10
         return b != IntPtr.Zero && Native.IsWindowVisible(b);
+    }
+
+    // ---------- auto-hide ----------
+    // A low-level mouse hook (on the hook thread) sees the pointer reach the bottom edge the instant it
+    // happens, with no polling delay; the bar then slides up in about 90 ms. It slides away again
+    // ~350 ms after the pointer leaves it, unless a menu, preview or the tray popup is open.
+    static volatile bool ahOn, ahHiddenNow;
+    static volatile int edgeY = int.MaxValue, edgeL, edgeR;
+    bool ahShown = true, ahSliding;
+    int ahFrom, ahTo, ahStart, ahDur, ahLastInside;
+    System.Windows.Forms.Timer ahTimer;
+    void SetAutoHide(bool on) {
+        autoHide = on; ahOn = on;
+        if (on) {
+            if (registered) {
+                APPBARDATA d = new APPBARDATA(); d.cbSize = Marshal.SizeOf(typeof(APPBARDATA)); d.hWnd = Handle;
+                Native.SHAppBarMessage(1, ref d);   // ABM_REMOVE: give the space back to windows
+                registered = false;
+            }
+            EnsureHookThread();
+            ahShown = true; ahLastInside = Environment.TickCount;   // stays up for a moment, then slides away
+            SetPos();
+        } else {
+            ahShown = true; ahHiddenNow = false; ahSliding = false;
+            RegisterBar(); SetPos();
+            if (layeredMode) RenderLayered(); else Invalidate();
+        }
+    }
+    void MouseAtEdge() {   // from the hook: pointer touched the bottom edge
+        if (!autoHide || fsHidden || ahShown && !ahSliding) return;
+        Slide(true);
+    }
+    void Slide(bool show) {
+        Rectangle scr = Screen.PrimaryScreen.Bounds;
+        int up = scr.Bottom - barH, down = scr.Bottom;
+        if (show == ahShown && !ahSliding) return;
+        ahShown = show; ahHiddenNow = !show;
+        ahFrom = Top; ahTo = show ? up : down;
+        ahDur = show ? 90 : 140; ahStart = Environment.TickCount; ahSliding = true;
+        if (show) {
+            ahLastInside = Environment.TickCount;
+            if (layeredMode) RenderLayered();   // fresh picture before it appears
+            Native.SetWindowPos(Handle, (IntPtr)(-1), Left, Top, 0, 0, 0x0001 | 0x0010 | 0x0040);   // on top, no focus
+        } else { HidePreview(); ClosePop(); }
+        if (ahTimer == null) {
+            ahTimer = new System.Windows.Forms.Timer();
+            ahTimer.Interval = 8;
+            ahTimer.Tick += delegate { SlideStep(); };
+        }
+        ahTimer.Start();
+        SlideStep();
+    }
+    void SlideStep() {
+        float k = Math.Min(1f, (Environment.TickCount - ahStart) / (float)ahDur);
+        float e = ahShown ? 1f - (float)Math.Pow(1 - k, 3) : k * k;   // fast start when showing, gentle start when hiding
+        int y = (int)Math.Round(ahFrom + (ahTo - ahFrom) * e);
+        Native.SetWindowPos(Handle, IntPtr.Zero, Left, y, 0, 0, 0x0001 | 0x0004 | 0x0010);   // move only
+        if (k >= 1f) { ahSliding = false; ahTimer.Stop(); if (layeredMode && ahShown) RenderLayered(); }
+    }
+    void AutoHideTick() {   // runs with the preview timer (~80 ms)
+        if (!autoHide || !ahShown || ahSliding || fsHidden) return;
+        Point c = Cursor.Position;
+        bool busy = Bounds.Contains(c) || dragging || (pop != null && pop.Visible) || (preview != null && preview.Visible)
+                    || trayShown || trayBusy;
+        if (busy) { ahLastInside = Environment.TickCount; return; }
+        if (Environment.TickCount - ahLastInside > 350) Slide(false);
     }
 
     // ---------- keep the real taskbar from holding space ----------
@@ -2417,6 +2488,11 @@ class Bar : Form {
 
     void SetPos() {
         Rectangle scr = Screen.PrimaryScreen.Bounds;
+        if (autoHide) {   // full width along the bottom edge; up when shown, just below the screen when hidden
+            edgeY = scr.Bottom - 1; edgeL = scr.Left; edgeR = scr.Right;
+            Bounds = new Rectangle(scr.Left, ahShown ? scr.Bottom - barH : scr.Bottom, scr.Width, barH);
+            return;
+        }
         APPBARDATA d = new APPBARDATA();
         d.cbSize = Marshal.SizeOf(typeof(APPBARDATA)); d.hWnd = Handle; d.uEdge = 3; // bottom
         d.rc.Left = scr.Left; d.rc.Right = scr.Right; d.rc.Bottom = scr.Bottom; d.rc.Top = scr.Bottom - barH;
@@ -3028,13 +3104,14 @@ class Bar : Form {
                 if (k == "style") { int.TryParse(v, out style); if (style < 0 || style > 2) style = 0; }
                 else if (k == "stats") showStats = v != "0";
                 else if (k == "search") searchKey = v != "0";
+                else if (k == "autohide") autoHide = v == "1";
             }
         } catch { }
     }
     void SaveSettings() {
         try {
             Directory.CreateDirectory(Path.GetDirectoryName(settingsFile));
-            File.WriteAllLines(settingsFile, new string[] { "style=" + style, "stats=" + (showStats ? 1 : 0), "search=" + (searchKey ? 1 : 0) });
+            File.WriteAllLines(settingsFile, new string[] { "style=" + style, "stats=" + (showStats ? 1 : 0), "search=" + (searchKey ? 1 : 0), "autohide=" + (autoHide ? 1 : 0) });
         } catch { }
     }
     // Uses Windows' (undocumented) accent policy: blur behind the bar, or a fully clear bar.
@@ -3071,7 +3148,7 @@ class Bar : Form {
         base.OnInvalidated(e);
         if (layeredMode && !layerPending && IsHandleCreated) { layerPending = true; BeginInvoke(new Action(RenderLayered)); }   // many redraw requests -> one render
     }
-    protected override void OnLocationChanged(EventArgs e) { base.OnLocationChanged(e); if (layeredMode) RenderLayered(); }
+    protected override void OnLocationChanged(EventArgs e) { base.OnLocationChanged(e); if (layeredMode && !ahSliding) RenderLayered(); }
     protected override void OnSizeChanged(EventArgs e) { base.OnSizeChanged(e); if (layeredMode) RenderLayered(); }
     // ---------- frosted background for "translucent" ----------
     // Windows only blurs behind a window through an undocumented trick that recent builds ignore.
@@ -3229,27 +3306,48 @@ class Bar : Form {
     // drawing or window snapshots, and Windows silently removes a keyboard hook that answers too slowly.
     static volatile bool searchOn;
     Thread hookThread;
+    static Native.LLProc mouseProc;
+    IntPtr msHook;
     void SetSearchKey(bool on) {
         searchOn = on;
-        if (!on || hookThread != null) return;
+        if (on) EnsureHookThread();
+    }
+    void EnsureHookThread() {
+        if (hookThread != null) return;
         hookThread = new Thread(delegate() {
             if (hookProc == null) hookProc = KeyHook;
-            kbHook = Native.SetWindowsHookEx(13, hookProc, Native.GetModuleHandle(null), 0);   // WH_KEYBOARD_LL
-            if (kbHook == IntPtr.Zero) Log.Write("search: keyboard hook failed");
+            if (mouseProc == null) mouseProc = MouseHook;
+            IntPtr mod = Native.GetModuleHandle(null);
+            kbHook = Native.SetWindowsHookEx(13, hookProc, mod, 0);    // WH_KEYBOARD_LL
+            msHook = Native.SetWindowsHookEx(14, mouseProc, mod, 0);   // WH_MOUSE_LL
+            if (kbHook == IntPtr.Zero || msHook == IntPtr.Zero) Log.Write("input hooks: keyboard " + (kbHook != IntPtr.Zero) + ", mouse " + (msHook != IntPtr.Zero));
             System.Windows.Forms.Timer rehook = new System.Windows.Forms.Timer();
-            rehook.Interval = 5 * 60 * 1000;   // re-install now and then, in case Windows dropped it (e.g. after sleep)
+            rehook.Interval = 5 * 60 * 1000;   // re-install now and then, in case Windows dropped them (e.g. after sleep)
             rehook.Tick += delegate {
-                IntPtr old = kbHook;
-                kbHook = Native.SetWindowsHookEx(13, hookProc, Native.GetModuleHandle(null), 0);
-                if (old != IntPtr.Zero && kbHook != IntPtr.Zero) Native.UnhookWindowsHookEx(old);
-                else if (kbHook == IntPtr.Zero) kbHook = old;
+                IntPtr oldK = kbHook, oldM = msHook;
+                kbHook = Native.SetWindowsHookEx(13, hookProc, mod, 0);
+                if (oldK != IntPtr.Zero && kbHook != IntPtr.Zero) Native.UnhookWindowsHookEx(oldK); else if (kbHook == IntPtr.Zero) kbHook = oldK;
+                msHook = Native.SetWindowsHookEx(14, mouseProc, mod, 0);
+                if (oldM != IntPtr.Zero && msHook != IntPtr.Zero) Native.UnhookWindowsHookEx(oldM); else if (msHook == IntPtr.Zero) msHook = oldM;
             };
             rehook.Start();
-            Application.Run();   // message loop for the hook
+            Application.Run();   // message loop for the hooks
         });
         hookThread.IsBackground = true;
         hookThread.SetApartmentState(ApartmentState.STA);
         hookThread.Start();
+    }
+    // Only compares two numbers per mouse move; the work happens on the bar's own thread.
+    int edgeFired;
+    IntPtr MouseHook(int code, IntPtr w, IntPtr l) {
+        if (code >= 0 && ahOn && ahHiddenNow && w.ToInt32() == 0x200) {   // WM_MOUSEMOVE while hidden
+            int x = Marshal.ReadInt32(l), y = Marshal.ReadInt32(l, 4);
+            if (y >= edgeY && x >= edgeL && x < edgeR) {
+                int now = Environment.TickCount;
+                if (now - edgeFired > 60) { edgeFired = now; try { BeginInvoke(new Action(MouseAtEdge)); } catch { } }
+            }
+        }
+        return Native.CallNextHookEx(msHook, code, w, l);
     }
     IntPtr KeyHook(int code, IntPtr w, IntPtr l) {
         if (code >= 0 && searchOn) {
@@ -3287,6 +3385,7 @@ class Bar : Form {
         m.Add(MI(null, "Show desktop", delegate { Key2(0x5B, 0x44); }));
         m.Add(MI(showStats ? "\uE73E" : null, "Show CPU and RAM", delegate { showStats = !showStats; SaveSettings(); Invalidate(); }));
         m.Add(MI(searchKey ? "\uE73E" : null, "Win+Space search", delegate { searchKey = !searchKey; SetSearchKey(searchKey); SaveSettings(); }));
+        m.Add(MI(autoHide ? "\uE73E" : null, "Auto-hide", delegate { SetAutoHide(!autoHide); SaveSettings(); }));
         m.Add(MI("\uE838", "Open Thinbar Search folder", delegate {
             try { string cd = AppIndex.CustomDir(); Directory.CreateDirectory(cd); Process.Start("explorer.exe", "\"" + cd + "\""); } catch { }
         }));
