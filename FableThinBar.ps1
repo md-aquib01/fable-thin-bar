@@ -2416,8 +2416,8 @@ class Bar : Form {
     Rectangle ShownRect() {
         Rectangle scr = Screen.PrimaryScreen.Bounds;
         if (floating) {
-            int m = (int)(28 * scale);
-            return new Rectangle(scr.Left + m, scr.Bottom - barH - FloatGap, scr.Width - 2 * m, barH);
+            int m = (int)(28 * scale), fh = (int)(40 * scale);   // floating bar is a bit taller than the docked one
+            return new Rectangle(scr.Left + m, scr.Bottom - fh - FloatGap, scr.Width - 2 * m, fh);
         }
         if (autoHide) return new Rectangle(scr.Left, scr.Bottom - barH, scr.Width, barH);
         return Bounds;
@@ -3283,7 +3283,7 @@ class Bar : Form {
             //   translucent = blurred wallpaper under a dark tint (solid, so it looks like frosted glass)
             //   transparent = almost nothing (never 0, or clicks would fall through to the desktop)
             int ta = style == 1 ? 255 : (style == 0 ? 255 : 2), tr = style == 0 ? BG.R : 18, tg = style == 0 ? BG.G : 18, tbl = style == 0 ? BG.B : 20;
-            float rad = floating ? 9 * scale : 0;
+            float rad = floating ? 11 * scale : 0;
             int[] wall = style == 1 ? WallStrip(W, H) : null;
             const int TINT = 150;   // how dark the glass is (0-255)
             int[] po = new int[n];
